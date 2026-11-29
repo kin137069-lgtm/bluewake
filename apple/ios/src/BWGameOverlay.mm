@@ -343,6 +343,7 @@ static UIAlertAction* BWHDAction(UIAlertController* alert, NSString* title, UIAl
 - (void)tapIdentifier:(NSString*)identifier holdSeconds:(double)hold;
 - (void)refreshDragLook;
 - (void)endCameraDrag;
+- (double)dragLookSensitivity;
 @end
 
 static void BWDumpMenu(UIMenuElement* element, int depth) {
@@ -374,6 +375,7 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
     float _dragHoldX, _dragHoldY;
     CADisplayLink* _dragDisplayLink;
     NSTimeInterval _dragLastMoveTime;
+    NSTimeInterval _dragLastTickTime;
     UIView* _dpadGroup;
     NSMutableArray<BWGameButton*>* _buttons;
     NSMutableArray<UIGestureRecognizer*>* _editGestures;
@@ -739,9 +741,45 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
         action.state = [defaults boolForKey:k] ? UIMenuElementStateOn : UIMenuElementStateOff;
         return action;
     };
+    // A toggle whose setting has a non-NO default: the checkmark and the flip
+    // both use the effective value, so the menu never disagrees with the game.
+    UIAction* (^toggleDefault)(NSString*, const char*, BOOL) = ^UIAction*(NSString* title, const char* key, BOOL fallback) {
+        NSString* k = @(key);
+        UIAction* action = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction* a) {
+            (void)a;
+            NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+            [d setBool:!BWBoolDefault(k, fallback) forKey:k];
+            bluewake_settings_changed();
+            [weakSelf refreshMenu];
+        }];
+        action.state = BWBoolDefault(k, fallback) ? UIMenuElementStateOn : UIMenuElementStateOff;
+        return action;
+    };
+    // Drag sensitivity, like AC2's 0.25–3.0: a choice list, same shape as the
+    // Smooth Motion choices above.
+    const double dragSensitivity = [weakSelf dragLookSensitivity];
+    UIAction* (^sensitivityAction)(NSString*, double) = ^UIAction*(NSString* title, double value) {
+        UIAction* action = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction* a) {
+            (void)a;
+            [[NSUserDefaults standardUserDefaults] setDouble:value forKey:@BW_DRAG_LOOK_SENSITIVITY_KEY];
+            bluewake_settings_changed();
+            [weakSelf refreshMenu];
+        }];
+        action.state = dragSensitivity == value ? UIMenuElementStateOn : UIMenuElementStateOff;
+        return action;
+    };
+    UIMenu* dragSensitivityMenu = [UIMenu menuWithTitle:@"Drag Sensitivity" image:[UIImage systemImageNamed:@"speedometer"]
+                                             identifier:nil options:0 children:@[
+        sensitivityAction(@"0.25× (Slow)", 0.25),
+        sensitivityAction(@"0.5×", 0.5),
+        sensitivityAction(@"1×", 1.0),
+        sensitivityAction(@"2×", 2.0),
+        sensitivityAction(@"3× (Fast)", 3.0),
+    ]];
     UIMenu* cameraMenu = [UIMenu menuWithTitle:@"Camera Stick" image:[UIImage systemImageNamed:@"camera.rotate"]
                                     identifier:nil options:0 children:@[
-        toggle(@"Drag to Look", BW_DRAG_LOOK_KEY),
+        toggleDefault(@"Drag to Look", BW_DRAG_LOOK_KEY, YES),
+        dragSensitivityMenu,
         toggle(@"Invert Horizontal", BW_INVERT_CAMERA_X_KEY),
         toggle(@"Invert Vertical", BW_INVERT_CAMERA_Y_KEY),
     ]];
@@ -2148,23 +2186,29 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
 
 // ---------------------------------------------------------------- drag to look
 
-// Drag to look (BW_DRAG_LOOK_KEY, off by default): a finger drag on the empty
+// Drag to look (BW_DRAG_LOOK_KEY, on by default): a finger drag on the empty
 // right half of the screen turns the camera, instead of the spring-centred
 // camera stick. The drag feeds the same C-stick channel the stick uses
-// (stick:movedX:y: above), so the camera turns at the game's own C-stick rate
-// — the same speed as holding the stick at full tilt. While the finger moves,
-// the drag holds a deflection proportional to its speed (8 points of travel
-// between touch events is full tilt); when the finger stops or lifts, the
-// deflection decays to zero within a fraction of a second, so the camera
-// eases to a stop instead of spinning on. The camera stick itself is hidden
-// while drag to look is on (refreshDragLook); turning the setting off brings
-// it back.
-static const CGFloat kDragLookFullTiltPoints = 8.0;  // points per touch event
+// (stick:movedX:y: above), so the camera turns at the game's own C-stick rate.
+// Like AC2's native drag-look, the held deflection is the finger's speed in
+// points a second — 120 points a second, times the sensitivity (0.25–3.0,
+// BW_DRAG_LOOK_SENSITIVITY_KEY, default 1.0, read fresh on every move so a
+// change takes effect at once), is a full tilt — so the camera turns the same
+// at 60 and 120 Hz. Between touch events the deflection holds steady; when
+// the finger stops or lifts, it decays to zero in real time (halving every
+// 30 ms after 25 ms still), so the camera eases to a stop instead of spinning
+// on. The camera stick itself is hidden while drag to look is on
+// (refreshDragLook); turning the setting off brings it back.
+static const CGFloat kDragLookFullTiltPointsPerSecond = 120.0;  // points/second at full tilt
 static const NSTimeInterval kDragLookDecayAfter = 0.025;  // still seconds before decay
-static const CGFloat kDragLookDecayPerFrame = 0.5;  // halve the held deflection per frame
+static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halving while decaying
 
 - (BOOL)dragLookEnabled {
-    return BWBoolDefault(@BW_DRAG_LOOK_KEY, NO);
+    return BWBoolDefault(@BW_DRAG_LOOK_KEY, YES);
+}
+
+- (double)dragLookSensitivity {
+    return std::clamp(BWDefault(@BW_DRAG_LOOK_SENSITIVITY_KEY, 1.0), 0.25, 3.0);
 }
 
 - (void)refreshDragLook {
@@ -2182,6 +2226,7 @@ static const CGFloat kDragLookDecayPerFrame = 0.5;  // halve the held deflection
     _dragLastPoint = [touch locationInView:self];
     _dragHoldX = _dragHoldY = 0.0f;
     _dragLastMoveTime = CFAbsoluteTimeGetCurrent();
+    _dragLastTickTime = _dragLastMoveTime;
     if (_dragDisplayLink == nil) {
         _dragDisplayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(cameraDragTick)];
         [_dragDisplayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -2195,10 +2240,17 @@ static const CGFloat kDragLookDecayPerFrame = 0.5;  // halve the held deflection
     CGFloat dx = p.x - _dragLastPoint.x;
     CGFloat dy = p.y - _dragLastPoint.y;
     _dragLastPoint = p;
-    _dragLastMoveTime = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval dt = now - _dragLastMoveTime;
+    _dragLastMoveTime = now;
+    _dragLastTickTime = now;
+    // Finger speed in points a second, not points an event: the same swipe
+    // turns the camera the same at 60 and 120 Hz (AC2's 120 Hz fix).
+    dt = std::clamp(dt, 1.0 / 240.0, 0.25);
+    const double speed = [self dragLookSensitivity] / kDragLookFullTiltPointsPerSecond;
     // Same signs as the stick: right is +x, up is +y (screen y points down).
-    _dragHoldX = (float)std::clamp(dx / kDragLookFullTiltPoints, -1.0, 1.0);
-    _dragHoldY = (float)std::clamp(-dy / kDragLookFullTiltPoints, -1.0, 1.0);
+    _dragHoldX = (float)std::clamp(dx / dt * speed, -1.0, 1.0);
+    _dragHoldY = (float)std::clamp(-dy / dt * speed, -1.0, 1.0);
     [self publishCameraDrag];
 }
 
@@ -2208,10 +2260,16 @@ static const CGFloat kDragLookDecayPerFrame = 0.5;  // halve the held deflection
         _dragDisplayLink = nil;
         return;
     }
-    if (CFAbsoluteTimeGetCurrent() - _dragLastMoveTime < kDragLookDecayAfter)
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval dt = now - _dragLastTickTime;
+    _dragLastTickTime = now;
+    if (now - _dragLastMoveTime < kDragLookDecayAfter)
         return;
-    _dragHoldX *= (float)kDragLookDecayPerFrame;
-    _dragHoldY *= (float)kDragLookDecayPerFrame;
+    // Real-time decay: halve every 30 ms once the finger has really stopped,
+    // so the camera stops promptly without stuttering after a frame hitch.
+    const double decay = pow(0.5, dt / kDragLookDecayHalflife);
+    _dragHoldX *= (float)decay;
+    _dragHoldY *= (float)decay;
     if (fabsf(_dragHoldX) < 0.02f)
         _dragHoldX = 0.0f;
     if (fabsf(_dragHoldY) < 0.02f)
