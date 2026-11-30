@@ -341,7 +341,6 @@ static UIAlertAction* BWHDAction(UIAlertController* alert, NSString* title, UIAl
 - (void)endLayoutEditing;
 - (void)clearTouchInput;
 - (void)tapIdentifier:(NSString*)identifier holdSeconds:(double)hold;
-- (void)refreshDragLook;
 - (void)endCameraDrag;
 - (double)dragLookSensitivity;
 @end
@@ -367,7 +366,6 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
     BWMenuButton* _menuButton;
     BOOL _menuStale; // a switch changed while the menu stayed open
     BWStickView* _moveStick;
-    BWStickView* _cStick;
     // Drag to look (see cameraDrag* below): one drag at a time on the empty
     // right half of the screen.
     UITouch* _dragTouch;
@@ -564,7 +562,6 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
 
 - (void)refreshMenu {
     _menuButton.menu = [self buildMenu];
-    [self refreshDragLook];
 }
 
 // Switches that keep the menu open (#104): the open submenu keeps its identity
@@ -741,20 +738,6 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
         action.state = [defaults boolForKey:k] ? UIMenuElementStateOn : UIMenuElementStateOff;
         return action;
     };
-    // A toggle whose setting has a non-NO default: the checkmark and the flip
-    // both use the effective value, so the menu never disagrees with the game.
-    UIAction* (^toggleDefault)(NSString*, const char*, BOOL) = ^UIAction*(NSString* title, const char* key, BOOL fallback) {
-        NSString* k = @(key);
-        UIAction* action = [UIAction actionWithTitle:title image:nil identifier:nil handler:^(__kindof UIAction* a) {
-            (void)a;
-            NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-            [d setBool:!BWBoolDefault(k, fallback) forKey:k];
-            bluewake_settings_changed();
-            [weakSelf refreshMenu];
-        }];
-        action.state = BWBoolDefault(k, fallback) ? UIMenuElementStateOn : UIMenuElementStateOff;
-        return action;
-    };
     // Drag sensitivity, like AC2's 0.25–3.0: a choice list, same shape as the
     // Smooth Motion choices above.
     const double dragSensitivity = [weakSelf dragLookSensitivity];
@@ -776,9 +759,8 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
         sensitivityAction(@"2×", 2.0),
         sensitivityAction(@"3× (Fast)", 3.0),
     ]];
-    UIMenu* cameraMenu = [UIMenu menuWithTitle:@"Camera Stick" image:[UIImage systemImageNamed:@"camera.rotate"]
+    UIMenu* cameraMenu = [UIMenu menuWithTitle:@"Camera drag" image:[UIImage systemImageNamed:@"camera.rotate"]
                                     identifier:nil options:0 children:@[
-        toggleDefault(@"Drag to Look", BW_DRAG_LOOK_KEY, YES),
         dragSensitivityMenu,
         toggle(@"Invert Horizontal", BW_INVERT_CAMERA_X_KEY),
         toggle(@"Invert Vertical", BW_INVERT_CAMERA_Y_KEY),
@@ -2009,11 +1991,6 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
     _moveStick.accessibilityIdentifier = @"move";
     [_moveStick applyBaseColor:[UIColor colorWithWhite:0.13 alpha:0.86]
                     thumbColor:[UIColor colorWithWhite:0.58 alpha:0.94]];
-    _cStick = [self makeStick];
-    _cStick.accessibilityLabel = @"Camera stick";
-    _cStick.accessibilityIdentifier = @"c";
-    [_cStick applyBaseColor:[UIColor colorWithRed:0.91 green:0.66 blue:0.08 alpha:0.90]
-                 thumbColor:[UIColor colorWithRed:1.00 green:0.84 blue:0.25 alpha:0.98]];
 
     [self addButton:@"A" mask:BLUEWAKE_TOUCH_A identifier:@"A"];
     [self addButton:@"B" mask:BLUEWAKE_TOUCH_B identifier:@"B"];
@@ -2046,7 +2023,6 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
     _dpadGroup.userInteractionEnabled = NO;
     [self addSubview:_dpadGroup];
     [self addEditGestures:_dpadGroup];
-    [self refreshDragLook];
 }
 
 - (BWStickView*)makeStick {
@@ -2110,14 +2086,20 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
 - (void)stick:(BWStickView*)stick movedX:(float)x y:(float)y {
     if (_editing || [self touchControlsHidden])
         return;
-    const int8_t xi = (int8_t)std::lround(x * 127.0f), yi = (int8_t)std::lround(y * 127.0f);
-    if (stick == _moveStick) {
-        _pad.stick_x = xi;
-        _pad.stick_y = yi;
-    } else {
-        _pad.c_stick_x = xi;
-        _pad.c_stick_y = yi;
-    }
+    if (stick != _moveStick)
+        return;
+    _pad.stick_x = (int8_t)std::lround(x * 127.0f);
+    _pad.stick_y = (int8_t)std::lround(y * 127.0f);
+    [self publish];
+}
+
+// The camera's C-stick channel, written straight into the pad: drag to look
+// (and the "c:" test hook) publish here, since there is no camera stick view.
+- (void)publishCStickX:(float)x y:(float)y {
+    if (_editing || [self touchControlsHidden])
+        return;
+    _pad.c_stick_x = (int8_t)std::lround(x * 127.0f);
+    _pad.c_stick_y = (int8_t)std::lround(y * 127.0f);
     [self publish];
 }
 
@@ -2154,15 +2136,23 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
         return;
     }
     if ([identifier hasPrefix:@"move:"] || [identifier hasPrefix:@"c:"]) {
-        // move:x,y or c:x,y holds a stick at that deflection (-1..1, +y up).
+        // move:x,y holds the move stick at that deflection (-1..1, +y up);
+        // c:x,y holds the camera there instead (drag to look has no stick view).
         NSArray<NSString*>* parts = [[identifier substringFromIndex:[identifier rangeOfString:@":"].location + 1]
             componentsSeparatedByString:@","];
-        BWStickView* stick = [identifier hasPrefix:@"move:"] ? _moveStick : _cStick;
         if (parts.count == 2) {
-            [self stick:stick movedX:parts[0].floatValue y:parts[1].floatValue];
+            const BOOL isMove = [identifier hasPrefix:@"move:"];
+            const float x = parts[0].floatValue, y = parts[1].floatValue;
+            if (isMove)
+                [self stick:_moveStick movedX:x y:y];
+            else
+                [self publishCStickX:x y:y];
             fprintf(stderr, "[shell] test stick %s\n", identifier.UTF8String);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [self stick:stick movedX:0 y:0];
+                if (isMove)
+                    [self stick:_moveStick movedX:0 y:0];
+                else
+                    [self publishCStickX:0 y:0];
                 fprintf(stderr, "[shell] test stick released\n");
             });
         }
@@ -2179,46 +2169,34 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
         button.transform = CGAffineTransformIdentity;
     _pad = BlueWakeTouchPad{};
     [_moveStick reset];
-    [_cStick reset];
     _pad = BlueWakeTouchPad{};
     bluewake_touch_clear();
 }
 
 // ---------------------------------------------------------------- drag to look
 
-// Drag to look (BW_DRAG_LOOK_KEY, on by default): a finger drag on the empty
-// right half of the screen turns the camera, instead of the spring-centred
-// camera stick. The drag feeds the same C-stick channel the stick uses
-// (stick:movedX:y: above), so the camera turns at the game's own C-stick rate.
-// Like AC2's native drag-look, the held deflection is the finger's speed in
-// points a second — 120 points a second, times the sensitivity (0.25–3.0,
-// BW_DRAG_LOOK_SENSITIVITY_KEY, default 1.0, read fresh on every move so a
-// change takes effect at once), is a full tilt — so the camera turns the same
-// at 60 and 120 Hz. Between touch events the deflection holds steady; when
-// the finger stops or lifts, it decays to zero in real time (halving every
-// 30 ms after 25 ms still), so the camera eases to a stop instead of spinning
-// on. The camera stick itself is hidden while drag to look is on
-// (refreshDragLook); turning the setting off brings it back.
+// Drag to look is the only camera control on touch: a finger drag on the empty
+// right half of the screen turns the camera. There is no camera stick any more
+// (the player never used it), so the drag writes the C-stick channel straight
+// into the pad (publishCStickX below) and the camera turns at the game's own
+// C-stick rate. Like AC2's native drag-look, the held deflection is the
+// finger's speed in points a second — 120 points a second, times the
+// sensitivity (0.25–3.0, BW_DRAG_LOOK_SENSITIVITY_KEY, default 1.0, read fresh
+// on every move so a change takes effect at once), is a full tilt — so the
+// camera turns the same at 60 and 120 Hz. Between touch events the deflection
+// holds steady; when the finger stops or lifts, it decays to zero in real time
+// (halving every 30 ms after 25 ms still), so the camera eases to a stop
+// instead of spinning on.
 static const CGFloat kDragLookFullTiltPointsPerSecond = 120.0;  // points/second at full tilt
 static const NSTimeInterval kDragLookDecayAfter = 0.025;  // still seconds before decay
 static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halving while decaying
-
-- (BOOL)dragLookEnabled {
-    return BWBoolDefault(@BW_DRAG_LOOK_KEY, YES);
-}
 
 - (double)dragLookSensitivity {
     return std::clamp(BWDefault(@BW_DRAG_LOOK_SENSITIVITY_KEY, 1.0), 0.25, 3.0);
 }
 
-- (void)refreshDragLook {
-    _cStick.hidden = [self dragLookEnabled];
-    if (_cStick.hidden)
-        [self endCameraDrag];
-}
-
 - (void)publishCameraDrag {
-    [self stick:_cStick movedX:_dragHoldX y:_dragHoldY];
+    [self publishCStickX:_dragHoldX y:_dragHoldY];
 }
 
 - (void)startCameraDrag:(UITouch*)touch {
@@ -2291,21 +2269,21 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
     }
 }
 
-// Empty space on the right half of the screen is the drag area while drag to
-// look is on. Touches on a control still go to that control; everywhere else
-// the touch falls through to the game view, as before.
+// Empty space on the right half of the screen is the drag area: drag to look
+// is the only camera control. Touches on a control still go to that control;
+// everywhere else the touch falls through to the game view, as before.
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
     UIView* hit = [super hitTest:point withEvent:event];
     if (hit != nil)
         return hit;
-    if ([self dragLookEnabled] && !_editing && ![self touchControlsHidden] &&
+    if (!_editing && ![self touchControlsHidden] &&
         point.x > CGRectGetMidX(self.bounds))
         return self;
     return nil;
 }
 
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-    if (_dragTouch == nil && [self dragLookEnabled] && !_editing && ![self touchControlsHidden])
+    if (_dragTouch == nil && !_editing && ![self touchControlsHidden])
         [self startCameraDrag:touches.anyObject];
 }
 
@@ -2352,13 +2330,6 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
         phone ? BWFrameAtNormalizedCenter(safe, 0.1234722222, 0.7803490991, stick, stick)
         : pad ? BWFrameAtNormalizedCenter(safe, 0.1310395315, 0.7905894519, stick, stick)
               : CGRectMake(CGRectGetMinX(safe) + margin, CGRectGetMaxY(safe) - stick - margin, stick, stick)];
-    [self place:_cStick identifier:@"c" defaultFrame:
-        phone ? BWFrameAtNormalizedCenter(safe, 0.9233055556, 0.8130067568, camera, camera)
-        // SunPad's tablet defaults were tuned on a larger iPad; on an
-        // 11-inch screen the C-stick, L and Start overlapped their
-        // neighbours, so those sit slightly further out.
-        : pad ? BWFrameAtNormalizedCenter(safe, 0.9062957540, 0.8800000000, camera, camera)
-              : CGRectMake(CGRectGetMaxX(safe) - margin - camera, CGRectGetMaxY(safe) - margin - camera, camera, camera)];
 
     BWGameButton* a = [self buttonWithMask:BLUEWAKE_TOUCH_A];
     [self place:a identifier:@"A" defaultFrame:
@@ -2454,7 +2425,7 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
     auto at = [](CGFloat x, CGFloat y, CGFloat fw, CGFloat fh) {
         return [NSValue valueWithCGRect:CGRectMake(x - fw * 0.5, y - fh * 0.5, fw, fh)];
     };
-    const CGFloat stick = col, camera = col * 0.80, d = col * 0.30;
+    const CGFloat stick = col, d = col * 0.30;
     const CGFloat a = col * 0.60, b = col * 0.42, face = col * 0.40, z = col * 0.36;
     const CGFloat pillH = col * 0.38;
     return @{
@@ -2470,7 +2441,6 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
         @"X": at(rx + col * 0.27, top + h * 0.34 + col * 0.10, face, face),
         @"A": at(rx + col * 0.16, top + h * 0.53, a, a),
         @"B": at(rx - col * 0.30, top + h * 0.53 + col * 0.30, b, b),
-        @"c": at(rx, bottom - camera * 0.5 - 6.0, camera, camera),
     };
 }
 
@@ -2515,7 +2485,6 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
 - (NSArray<UIView*>*)gameplayControls {
     NSMutableArray<UIView*>* controls = [NSMutableArray arrayWithArray:_buttons];
     [controls addObject:_moveStick];
-    [controls addObject:_cStick];
     return controls;
 }
 
@@ -2532,12 +2501,6 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
     const CGFloat alpha = _editing ? 1.0 : BWDefault(kOpacityKey, 0.8);
     for (UIView* control in [self gameplayControls]) {
         BOOL extraHidden = NO;
-        // The camera stick stays hidden while drag to look is on: refreshDragLook
-        // hides it at setup, but this loop runs again on every layout pass and
-        // would otherwise un-hide it (it only carves out Jump/Sprint above).
-        // In edit mode it has to stay visible so it can be moved and resized.
-        if (control == _cStick)
-            extraHidden = [self dragLookEnabled] && !_editing;
         if ([control isKindOfClass:BWGameButton.class]) {
             const uint16_t mask = ((BWGameButton*)control).inputMask;
             extraHidden = (mask == BLUEWAKE_TOUCH_JUMP || mask == BLUEWAKE_TOUCH_SPRINT)
