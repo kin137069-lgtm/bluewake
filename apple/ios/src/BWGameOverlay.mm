@@ -2532,6 +2532,12 @@ static const NSTimeInterval kDragLookDecayHalflife = 0.030;  // seconds per halv
     const CGFloat alpha = _editing ? 1.0 : BWDefault(kOpacityKey, 0.8);
     for (UIView* control in [self gameplayControls]) {
         BOOL extraHidden = NO;
+        // The camera stick stays hidden while drag to look is on: refreshDragLook
+        // hides it at setup, but this loop runs again on every layout pass and
+        // would otherwise un-hide it (it only carves out Jump/Sprint above).
+        // In edit mode it has to stay visible so it can be moved and resized.
+        if (control == _cStick)
+            extraHidden = [self dragLookEnabled] && !_editing;
         if ([control isKindOfClass:BWGameButton.class]) {
             const uint16_t mask = ((BWGameButton*)control).inputMask;
             extraHidden = (mask == BLUEWAKE_TOUCH_JUMP || mask == BLUEWAKE_TOUCH_SPRINT)
