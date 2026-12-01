@@ -29,6 +29,7 @@ extern "C" {
 #define BW_GYRO_AIM_KEY "BlueWake.GyroAim"               // bool, applies at once (gyro_aim.h, #188)
 #define BW_DRAG_LOOK_SENSITIVITY_KEY "BlueWake.DragLookSensitivity"  // double, 0.25-3.0
 #define BW_CAMERA_STICK_KEY "BlueWake.CameraStick"  // bool, the optional fixed camera stick; default NO
+#define BW_METAL_HUD_KEY "BlueWake.MetalHUD"  // bool, Apple's Metal HUD; default NO, applies at launch
 // Better Wind Waker's settings (game options, runtime/host/src/game_options.h):
 // BW_OPTION_KEY_PREFIX + the option's name, a bool set only once the player
 // changes it from its default; applies at launch.

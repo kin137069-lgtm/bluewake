@@ -345,6 +345,11 @@ int main(int argc, char** argv) {
         // 0 keeps the original 4:3 picture, 1 fills the screen.
         if ([[NSUserDefaults standardUserDefaults] integerForKey:@"BlueWake.AspectMode"] == 1)
             bw_default("DOL_AURORA_ASPECT_FIT", @"0");
+        // Apple's Metal HUD (the Display menu's "Apple Metal HUD", off by
+        // default): MTL_HUD_ENABLED must be set before the first Metal device
+        // is created, so it applies at launch, like the aspect choice.
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@(BW_METAL_HUD_KEY)])
+            bw_default("MTL_HUD_ENABLED", @"1");
         const char* root = getenv("BLUEWAKE_ROOT");
         const char* composite_env = getenv("BLUEWAKE_COMPOSITE");
         NSString* composite = composite_env != NULL && composite_env[0] != '\0'

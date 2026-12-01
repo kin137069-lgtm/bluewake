@@ -26,6 +26,7 @@ extern "C" {
 #include "BWHDImportOperation.h"
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <sys/utsname.h>
@@ -68,6 +69,7 @@ static NSString* const kHideOnControllerKey = @"BlueWake.HideOnController";
 static NSString* const kShowTouchKey = @"BlueWake.ShowTouchControls";
 static NSString* const kShowFPSKey = @"BlueWake.ShowFPS";
 static NSString* const kCameraStickKey = @"BlueWake.CameraStick";  // bool, default NO
+static NSString* const kEditorGridKey = @"BlueWake.EditorGrid";  // bool, show the editor grid; default YES
 static NSString* const kMovementExtrasKey = @"BlueWake.MovementExtras";
 NSString* const BWAspectModeKey = @"BlueWake.AspectMode";  // read at launch
 
@@ -101,14 +103,57 @@ static CGRect BWFrameAtNormalizedCenter(CGRect safe, CGFloat x, CGFloat y, CGFlo
 
 @interface BWStickView : UIView
 @property(nonatomic, copy) void (^valueChanged)(float x, float y);
+@property(nonatomic) BOOL compass;  // the reference's compass-rose stick: teal base, white arrows, swirl thumb
 - (void)applyBaseColor:(UIColor*)base thumbColor:(UIColor*)thumb;
 - (void)handleTouch:(UITouch*)touch;  // the overlay forwards a floating-stick touch
 - (void)reset;
+- (void)layoutCompass;
 @end
+
+// A wind-swirl spiral (the reference's compass centre), drawn as a polyline
+// winding out from the middle of rect.
+static UIBezierPath* BWSpiralPath(CGRect rect, CGFloat turns) {
+    UIBezierPath* path = [UIBezierPath bezierPath];
+    const int steps = 64;
+    const CGFloat cx = CGRectGetMidX(rect), cy = CGRectGetMidY(rect);
+    const CGFloat maxR = std::min(rect.size.width, rect.size.height) * 0.5;
+    for (int i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / steps;
+        CGFloat angle = -M_PI_2 + t * turns * 2.0 * M_PI;
+        CGFloat r = t * maxR;
+        CGPoint p = CGPointMake(cx + r * cos(angle), cy + r * sin(angle));
+        if (i == 0)
+            [path moveToPoint:p];
+        else
+            [path addLineToPoint:p];
+    }
+    return path;
+}
 
 @implementation BWStickView {
     UIView* _thumb;
     float _x, _y;
+    CAShapeLayer* _compassArrows[4];  // N/E/S/W, only when compass is on
+    CAShapeLayer* _compassSpiral;     // swirl on the thumb, only when compass is on
+}
+@synthesize compass = _compass;
+
+- (void)setCompass:(BOOL)compass {
+    _compass = compass;
+    if (compass && _compassArrows[0] == nil) {
+        for (int i = 0; i < 4; i++) {
+            CAShapeLayer* arrow = [CAShapeLayer layer];
+            arrow.fillColor = [UIColor whiteColor].CGColor;
+            [self.layer insertSublayer:arrow below:_thumb.layer];
+            _compassArrows[i] = arrow;
+        }
+        _compassSpiral = [CAShapeLayer layer];
+        _compassSpiral.strokeColor = [UIColor whiteColor].CGColor;
+        _compassSpiral.fillColor = UIColor.clearColor.CGColor;
+        _compassSpiral.lineWidth = 2.0;
+        [_thumb.layer addSublayer:_compassSpiral];
+    }
+    [self setNeedsLayout];
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -133,6 +178,36 @@ static CGRect BWFrameAtNormalizedCenter(CGRect safe, CGFloat x, CGFloat y, CGFlo
     _thumb.bounds = CGRectMake(0, 0, thumb, thumb);
     _thumb.layer.cornerRadius = thumb * 0.5;
     [self placeThumb];
+    if (_compass)
+        [self layoutCompass];
+}
+
+- (void)layoutCompass {
+    CGFloat side = std::min(self.bounds.size.width, self.bounds.size.height);
+    CGFloat cx = CGRectGetMidX(self.bounds), cy = CGRectGetMidY(self.bounds);
+    CGFloat r = side * 0.36;  // arrows sit near the rim, clear of the thumb's travel
+    CGFloat a = side * 0.13;
+    UIBezierPath* tri = [UIBezierPath bezierPath];
+    [tri moveToPoint:CGPointMake(0, -a * 0.5)];
+    [tri addLineToPoint:CGPointMake(a * 0.5, a * 0.5)];
+    [tri addLineToPoint:CGPointMake(-a * 0.5, a * 0.5)];
+    [tri closePath];
+    const CGPoint centres[4] = {
+        CGPointMake(cx, cy - r),
+        CGPointMake(cx + r, cy),
+        CGPointMake(cx, cy + r),
+        CGPointMake(cx - r, cy),
+    };
+    const CGFloat rotations[4] = { 0, M_PI_2, M_PI, -M_PI_2 };
+    for (int i = 0; i < 4; i++) {
+        _compassArrows[i].bounds = CGRectMake(-a * 0.5, -a * 0.5, a, a);
+        _compassArrows[i].position = centres[i];
+        _compassArrows[i].path = tri.CGPath;
+        _compassArrows[i].transform = CATransform3DMakeRotation(rotations[i], 0, 0, 1);
+    }
+    _compassSpiral.frame = _thumb.bounds;
+    _compassSpiral.path = BWSpiralPath(CGRectInset(_thumb.bounds, _thumb.bounds.size.width * 0.18,
+                                                   _thumb.bounds.size.height * 0.18), 2.5).CGPath;
 }
 
 - (void)placeThumb {
@@ -178,10 +253,56 @@ static CGRect BWFrameAtNormalizedCenter(CGRect safe, CGFloat x, CGFloat y, CGFlo
 
 // ---------------------------------------------------------------- buttons
 
+// A bubble button, as in the reference (kid-with-sister-hd's fallback
+// drawing, recreated here in code — no artwork files copied): a coloured
+// disc, a white shine top-left, a navy rim (set in updateAppearance), and a
+// white wash while pressed. X/Y item slots add a dashed white ring.
 @interface BWGameButton : UIButton
 @property(nonatomic) uint16_t inputMask;
+@property(nonatomic, strong) CAShapeLayer* dashedOutline;  // X/Y only: dashed white ring
 @end
-@implementation BWGameButton
+@implementation BWGameButton {
+    UIView* _shineView;
+    UIView* _pressedView;
+}
+
+- (void)ensureBubbleViews {
+    if (_shineView != nil)
+        return;
+    _shineView = [[UIView alloc] initWithFrame:CGRectZero];
+    _shineView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.33];
+    _shineView.userInteractionEnabled = NO;
+    [self addSubview:_shineView];
+    _pressedView = [[UIView alloc] initWithFrame:CGRectZero];
+    _pressedView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.3];
+    _pressedView.userInteractionEnabled = NO;
+    _pressedView.hidden = YES;
+    [self addSubview:_pressedView];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self ensureBubbleViews];
+    CGFloat side = std::min(self.bounds.size.width, self.bounds.size.height);
+    CGFloat d = side * 0.35;
+    _shineView.frame = CGRectMake(side * 0.08, side * 0.08, d, d);
+    _shineView.layer.cornerRadius = d * 0.5;
+    _pressedView.frame = self.bounds;
+    _pressedView.layer.cornerRadius = side * 0.5;
+    if (_dashedOutline != nil) {
+        _dashedOutline.frame = self.bounds;
+        _dashedOutline.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(self.bounds, 3.0, 3.0)].CGPath;
+    }
+    // The shine stays under the title, the pressed wash over everything.
+    [self sendSubviewToBack:_shineView];
+    [self bringSubviewToFront:_pressedView];
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [self ensureBubbleViews];
+    _pressedView.hidden = !highlighted;
+}
 @end
 
 // The ellipsis button; the game is held while its menu is on screen.
@@ -205,6 +326,37 @@ static CGRect BWFrameAtNormalizedCenter(CGRect safe, CGFloat x, CGFloat y, CGFlo
     bluewake_pause_set(BLUEWAKE_PAUSE_MENU, false);
     if (self.didEndMenu)
         self.didEndMenu();
+}
+@end
+
+// The layout editor's grid background, as in the reference: a subtle white
+// grid over the whole screen, only while editing. Purely visual (touches
+// pass through it).
+@interface BWGridView : UIView
+@end
+@implementation BWGridView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
+
+- (void)drawRect:(CGRect)rect {
+    [[UIColor colorWithWhite:1.0 alpha:0.07] setStroke];
+    UIBezierPath* path = [UIBezierPath bezierPath];
+    const CGFloat step = 40.0;
+    for (CGFloat x = 0; x <= CGRectGetWidth(self.bounds); x += step) {
+        [path moveToPoint:CGPointMake(x, 0)];
+        [path addLineToPoint:CGPointMake(x, CGRectGetHeight(self.bounds))];
+    }
+    for (CGFloat y = 0; y <= CGRectGetHeight(self.bounds); y += step) {
+        [path moveToPoint:CGPointMake(0, y)];
+        [path addLineToPoint:CGPointMake(CGRectGetWidth(self.bounds), y)];
+    }
+    path.lineWidth = 1.0;
+    [path stroke];
 }
 @end
 
@@ -363,6 +515,7 @@ static UIAlertAction* BWHDAction(UIAlertController* alert, NSString* title, UIAl
 - (void)cancelMenuFadeTimer;
 - (void)removeSelectedControl;
 - (void)restoreRemovedControls;
+- (void)toggleEditorGrid;
 - (void)pinched:(UIPinchGestureRecognizer*)pinch;
 @end
 
@@ -419,6 +572,7 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
     UIView* _editorBar;
     UILabel* _editorHint;
     UISlider* _selectedSizeSlider;
+    BWGridView* _gridView;  // the editor's grid background, only while editing
     __weak UIView* _selected;
     CGFloat _pinchStartScale;  // the selected control's size when a pinch began
 
@@ -458,6 +612,9 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
         [self buildMenuButton];
         [self buildSettingsPanel];
         [self buildFPSLabel];
+        _gridView = [[BWGridView alloc] initWithFrame:CGRectZero];
+        _gridView.hidden = YES;
+        [self insertSubview:_gridView atIndex:0];  // behind the controls
         [self observeLifecycle];
         [self applyControllerVisibility];
     }
@@ -785,6 +942,18 @@ static const CGFloat kMenuFadeAlpha = 0.15;
         [weakSelf refreshMenu];
     }];
     showFPS.state = BWBoolDefault(kShowFPSKey, NO) ? UIMenuElementStateOn : UIMenuElementStateOff;
+    // Apple's Metal HUD (the reference's toggle): on shows the device, FPS,
+    // GPU and frame-interval graph. MTL_HUD_ENABLED must be set before the
+    // first Metal device is created, so it applies at next launch.
+    UIAction* metalHUD = [UIAction actionWithTitle:@"Apple Metal HUD" image:[UIImage systemImageNamed:@"gauge"]
+                                        identifier:nil handler:^(__kindof UIAction* a) {
+        (void)a;
+        NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+        [d setBool:![d boolForKey:@(BW_METAL_HUD_KEY)] forKey:@(BW_METAL_HUD_KEY)];
+        [weakSelf refreshMenu];
+    }];
+    metalHUD.state = BWBoolDefault(@(BW_METAL_HUD_KEY), NO) ? UIMenuElementStateOn : UIMenuElementStateOff;
+    metalHUD.subtitle = @"Applies at next launch";
     bluewake_settings_changed();
     const int smooth = g_bw_settings.smooth_motion;
     UIAction* (^smoothAction)(NSString*, NSInteger) = ^UIAction*(NSString* title, NSInteger value) {
@@ -805,7 +974,7 @@ static const CGFloat kMenuFadeAlpha = 0.15;
                                     identifier:nil options:0 children:smoothChoices];
     UIMenu* displayMenu = [UIMenu menuWithTitle:@"Display" image:[UIImage systemImageNamed:@"display"]
                                      identifier:nil options:0
-                                       children:@[ showFPS, smoothMotion, resolutionMenu, filteringMenu, aspectMenu ]];
+                                       children:@[ showFPS, metalHUD, smoothMotion, resolutionMenu, filteringMenu, aspectMenu ]];
 
     // Controller: camera stick direction and face-button mapping.
     UIAction* (^toggle)(NSString*, const char*) = ^UIAction*(NSString* title, const char* key) {
@@ -2082,15 +2251,19 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
     _moveStick = [self makeStick];
     _moveStick.accessibilityLabel = @"Move stick";
     _moveStick.accessibilityIdentifier = @"move";
-    [_moveStick applyBaseColor:[UIColor colorWithWhite:0.13 alpha:0.86]
-                    thumbColor:[UIColor colorWithWhite:0.58 alpha:0.94]];
+    // The reference's teal compass-rose stick (TEAL 22A6A0, lighter teal thumb).
+    _moveStick.compass = YES;
+    [_moveStick applyBaseColor:[UIColor colorWithRed:0x22/255.0 green:0xA6/255.0 blue:0xA0/255.0 alpha:0.85]
+                    thumbColor:[UIColor colorWithRed:0x4D/255.0 green:0xB8/255.0 blue:0xAB/255.0 alpha:0.95]];
 
     // The optional fixed camera stick (off by default): a small faded stick
     // on the right side, as in the reference. It writes the C-stick channel
-    // straight into the pad, like the drag.
+    // straight into the pad, like the drag. Plain, no compass.
     _camStick = [self makeCameraStick];
     _camStick.accessibilityLabel = @"Camera stick";
     _camStick.accessibilityIdentifier = @"camstick";
+    [_camStick applyBaseColor:[UIColor colorWithWhite:0.13 alpha:0.86]
+                   thumbColor:[UIColor colorWithWhite:0.58 alpha:0.94]];
 
     [self addButton:@"A" mask:BLUEWAKE_TOUCH_A identifier:@"A"];
     [self addButton:@"B" mask:BLUEWAKE_TOUCH_B identifier:@"B"];
@@ -2163,17 +2336,29 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
 - (void)addButton:(NSString*)label mask:(uint16_t)mask identifier:(NSString*)identifier {
     BWGameButton* button = [BWGameButton buttonWithType:UIButtonTypeSystem];
     [button setTitle:label forState:UIControlStateNormal];
+    // The reference's bubble colours (kid-with-sister-hd's ButtonStyle):
+    // GREEN 3CB043, RED D9362B, SKY 2F8FD8, VIOLET 7E4FC9, AMBER E9A925.
     UIColor* fill = [UIColor colorWithWhite:0.22 alpha:0.88];
     UIColor* title = UIColor.whiteColor;
     switch (mask) {
-    case BLUEWAKE_TOUCH_A: fill = [UIColor colorWithRed:0.08 green:0.56 blue:0.29 alpha:0.92]; break;
-    case BLUEWAKE_TOUCH_B: fill = [UIColor colorWithRed:0.78 green:0.10 blue:0.13 alpha:0.92]; break;
+    case BLUEWAKE_TOUCH_A: fill = [UIColor colorWithRed:0x3C/255.0 green:0xB0/255.0 blue:0x43/255.0 alpha:0.92]; break;
+    case BLUEWAKE_TOUCH_B: fill = [UIColor colorWithRed:0xD9/255.0 green:0x36/255.0 blue:0x2B/255.0 alpha:0.92]; break;
     case BLUEWAKE_TOUCH_X:
     case BLUEWAKE_TOUCH_Y:
-        fill = [UIColor colorWithWhite:0.72 alpha:0.92];
-        title = [UIColor colorWithWhite:0.12 alpha:1.0];
+        fill = [UIColor colorWithRed:0x2F/255.0 green:0x8F/255.0 blue:0xD8/255.0 alpha:0.92];
+        title = UIColor.whiteColor;
         break;
-    case BLUEWAKE_TOUCH_Z: fill = [UIColor colorWithRed:0.38 green:0.18 blue:0.58 alpha:0.94]; break;
+    case BLUEWAKE_TOUCH_DPAD_UP:
+    case BLUEWAKE_TOUCH_DPAD_DOWN:
+    case BLUEWAKE_TOUCH_DPAD_LEFT:
+    case BLUEWAKE_TOUCH_DPAD_RIGHT:
+        fill = [UIColor colorWithRed:0x7E/255.0 green:0x4F/255.0 blue:0xC9/255.0 alpha:0.94];
+        title = [UIColor colorWithRed:0xE9/255.0 green:0xA9/255.0 blue:0x25/255.0 alpha:1.0];
+        break;
+    case BLUEWAKE_TOUCH_Z:
+    case BLUEWAKE_TOUCH_R:
+        fill = [UIColor colorWithRed:0x7E/255.0 green:0x4F/255.0 blue:0xC9/255.0 alpha:0.94];
+        break;
     case BLUEWAKE_TOUCH_START: fill = [UIColor colorWithWhite:0.28 alpha:0.92]; break;
     default: break;
     }
@@ -2182,6 +2367,17 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
     button.backgroundColor = fill;
     button.layer.borderWidth = 2.0;
     button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.36].CGColor;
+    // X/Y are item slots: a dashed white ring, as in the reference.
+    if (mask == BLUEWAKE_TOUCH_X || mask == BLUEWAKE_TOUCH_Y) {
+        CAShapeLayer* dashed = [CAShapeLayer layer];
+        dashed.strokeColor = [UIColor whiteColor].CGColor;
+        dashed.fillColor = UIColor.clearColor.CGColor;
+        dashed.lineWidth = 2.0;
+        dashed.lineDashPattern = @[@6, @4];
+        dashed.zPosition = 10;
+        [button.layer addSublayer:dashed];
+        button.dashedOutline = dashed;
+    }
     button.accessibilityLabel = label;
     button.accessibilityIdentifier = identifier;
     button.inputMask = mask;
@@ -2464,6 +2660,7 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
 - (void)layoutSubviews {
     [super layoutSubviews];
     const CGRect safe = [self safeArea];
+    _gridView.frame = self.bounds;
     // SunPad's defaults: a fixed set on iPads at least 1000 points wide, a
     // reference 800x380 area scaled down elsewhere, normalized phone positions.
     const BOOL phone = BWIsPhone(self);
@@ -2557,7 +2754,7 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
     _settingsPanel.frame = CGRectMake(CGRectGetMaxX(safe) - panelWidth - 12.0, CGRectGetMinY(safe) + 60.0,
                                       panelWidth, MIN(330.0, CGRectGetHeight(safe) * 0.62));
     const CGFloat editorWidth = MIN(560.0, CGRectGetWidth(safe) - 24.0);
-    _editorBar.frame = CGRectMake(CGRectGetMidX(safe) - editorWidth * 0.5, CGRectGetMaxY(safe) - 100.0, editorWidth, 88.0);
+    _editorBar.frame = CGRectMake(CGRectGetMidX(safe) - editorWidth * 0.5, CGRectGetMaxY(safe) - 104.0, editorWidth, 92.0);
     [self updateAppearance];
     [self bringSubviewToFront:_settingsPanel];
     [self bringSubviewToFront:_editorBar];
@@ -2689,12 +2886,16 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
             border = control == _selected ? [UIColor colorWithRed:0.20 green:0.78 blue:1.0 alpha:1.0]
                                           : [UIColor colorWithRed:1.0 green:0.78 blue:0.20 alpha:0.95];
             width = control == _selected ? 4.0 : 3.0;
+        } else if (!_editing && [control isKindOfClass:BWGameButton.class]) {
+            // The reference's bubble buttons have a navy rim (NAVY 1B2A4A).
+            border = [UIColor colorWithRed:0x1B/255.0 green:0x2A/255.0 blue:0x4A/255.0 alpha:1.0];
         }
         control.layer.borderColor = border.CGColor;
         control.layer.borderWidth = width;
     }
     const BOOL showGroup = _editing;
     _dpadGroup.hidden = !showGroup || [removed containsObject:_dpadGroup.accessibilityIdentifier];
+    _gridView.hidden = !_editing || !BWBoolDefault(kEditorGridKey, YES);
     _dpadGroup.userInteractionEnabled = showGroup;
     _dpadGroup.layer.borderColor = (_selected == _dpadGroup ? [UIColor colorWithRed:0.20 green:0.78 blue:1.0 alpha:1.0]
                                                             : [UIColor colorWithRed:1.0 green:0.78 blue:0.20 alpha:0.95]).CGColor;
@@ -2832,10 +3033,23 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
     restore.tintColor = UIColor.whiteColor;
     restore.accessibilityLabel = @"Put removed controls back";
     [restore addTarget:self action:@selector(restoreRemovedControls) forControlEvents:UIControlEventTouchUpInside];
+    UIButton* gridToggle = [UIButton buttonWithType:UIButtonTypeSystem];
+    [gridToggle setImage:[UIImage systemImageNamed:@"square.grid.2x2" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+    gridToggle.tintColor = UIColor.whiteColor;
+    gridToggle.accessibilityLabel = @"Show or hide the editor grid";
+    [gridToggle addTarget:self action:@selector(toggleEditorGrid) forControlEvents:UIControlEventTouchUpInside];
+    UIButton* resetLayout = [UIButton buttonWithType:UIButtonTypeSystem];
+    [resetLayout setImage:[UIImage systemImageNamed:@"arrow.counterclockwise" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+    resetLayout.tintColor = UIColor.whiteColor;
+    resetLayout.accessibilityLabel = @"Reset the touch layout";
+    [resetLayout addTarget:self action:@selector(confirmResetLayout) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView* hintRow = [[UIStackView alloc] initWithArrangedSubviews:@[ _editorHint, gridToggle, resetLayout ]];
+    hintRow.alignment = UIStackViewAlignmentCenter;
+    hintRow.spacing = 8.0;
     UIStackView* controls = [[UIStackView alloc] initWithArrangedSubviews:@[ _selectedSizeSlider, remove, restore, done ]];
     controls.alignment = UIStackViewAlignmentCenter;
     controls.spacing = 12.0;
-    UIStackView* editor = [[UIStackView alloc] initWithArrangedSubviews:@[ _editorHint, controls ]];
+    UIStackView* editor = [[UIStackView alloc] initWithArrangedSubviews:@[ hintRow, controls ]];
     editor.axis = UILayoutConstraintAxisVertical;
     editor.alignment = UIStackViewAlignmentFill;
     editor.spacing = 4.0;
@@ -2853,6 +3067,10 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
         [remove.heightAnchor constraintEqualToConstant:40.0],
         [restore.widthAnchor constraintEqualToConstant:40.0],
         [restore.heightAnchor constraintEqualToConstant:40.0],
+        [gridToggle.widthAnchor constraintEqualToConstant:32.0],
+        [gridToggle.heightAnchor constraintEqualToConstant:32.0],
+        [resetLayout.widthAnchor constraintEqualToConstant:32.0],
+        [resetLayout.heightAnchor constraintEqualToConstant:32.0],
     ]];
 }
 
@@ -3073,6 +3291,15 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
     if (!_editing)
         return;
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:BWLayoutKey(self, @"RemovedControls")];
+    [self updateAppearance];
+}
+
+// The editor bar's grid button: shows or hides the grid background.
+- (void)toggleEditorGrid {
+    if (!_editing)
+        return;
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    [d setBool:!BWBoolDefault(kEditorGridKey, YES) forKey:kEditorGridKey];
     [self updateAppearance];
 }
 
