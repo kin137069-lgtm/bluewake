@@ -558,7 +558,9 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
     // not its speed.
     UITouch* _dragTouch;
     CGPoint _dragStartPoint;
-    NSTimeInterval _dragLastEndTime;  // the last drag's end: a second tap within 0.35 s centres the camera
+    CGPoint _dragLastPoint;
+    NSTimeInterval _dragStartTime;  // when the current drag started
+    NSTimeInterval _lastTapEndTime;  // when the last tap (not drag) ended: a second tap within 0.35 s centres the camera
     float _dragHoldX, _dragHoldY;
     UIView* _dpadGroup;
     NSMutableArray<BWGameButton*>* _buttons;
@@ -2513,11 +2515,15 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
 // Vertical" in the Camera drag menu) flip each axis on top of that — they used
 // to reach only a physical controller's right stick, never the drag.
 // Double-tap in the drag area centres the camera behind Link: the L button
-// does that in the game, so the tap pulses L for 150 ms, guarded so it never
-// releases a physically held L button.
+// does that in the game, so a double-tap pulses L for 150 ms, guarded so it
+// never releases a physically held L button. A tap is a touch that ends
+// quickly without travelling (under 0.3 s and 16 points); a swipe is not a
+// tap, so fast repeated swipes never centre the camera by accident.
 static const double kDragLookDefaultSensitivity = 1.0;  // 100% camera speed
 static const CGFloat kDragLookFullTiltPoints = 140.0;  // points of travel at full tilt
 static const NSTimeInterval kDragLookDoubleTapWindow = 0.35;  // seconds between taps
+static const NSTimeInterval kDragLookTapMaxDuration = 0.3;  // a tap ends within this long
+static const CGFloat kDragLookTapMaxMove = 16.0;  // a tap travels less than this far
 static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held for a centre
 
 - (double)dragLookSensitivity {
@@ -2531,12 +2537,9 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
 - (void)startCameraDrag:(UITouch*)touch {
     _dragTouch = touch;
     _dragStartPoint = [touch locationInView:self];
+    _dragLastPoint = _dragStartPoint;
+    _dragStartTime = CFAbsoluteTimeGetCurrent();
     _dragHoldX = _dragHoldY = 0.0f;
-    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-    // A second tap that starts soon after the last one ended is a double-tap:
-    // pulse L to centre the camera behind Link.
-    if (now - _dragLastEndTime < kDragLookDoubleTapWindow)
-        [self pulseCameraCentre];
     [self publishCameraDrag];
 }
 
@@ -2544,6 +2547,7 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
     if (touch != _dragTouch || _camStickHeld)
         return;  // while the camera stick is held it owns the C-stick channel
     CGPoint p = [touch locationInView:self];
+    _dragLastPoint = p;
     const double scale = [self dragLookSensitivity] / kDragLookFullTiltPoints;
     const double sx = g_bw_settings.invert_x ? 1.0 : -1.0;  // flipped by default, toggle flips back
     const double sy = g_bw_settings.invert_y ? -1.0 : 1.0;
@@ -2553,8 +2557,18 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
 }
 
 - (void)endCameraDrag {
+    // A tap is a touch that ends quickly without travelling. Two taps in a
+    // row centre the camera behind Link (the L pulse); a swipe is not a tap,
+    // so it neither pulses nor counts as the first tap of a pair.
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    CGFloat moved = hypot(_dragLastPoint.x - _dragStartPoint.x, _dragLastPoint.y - _dragStartPoint.y);
+    BOOL wasTap = (now - _dragStartTime < kDragLookTapMaxDuration) && (moved < kDragLookTapMaxMove);
+    if (wasTap) {
+        if (_dragStartTime - _lastTapEndTime < kDragLookDoubleTapWindow)
+            [self pulseCameraCentre];
+        _lastTapEndTime = now;
+    }
     _dragTouch = nil;
-    _dragLastEndTime = CFAbsoluteTimeGetCurrent();
     _dragHoldX = _dragHoldY = 0.0f;
     [self publishCameraDrag];
 }
