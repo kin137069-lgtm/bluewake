@@ -64,6 +64,12 @@ bool SDL_SendKeyboardKey(Uint64 timestamp, SDL_KeyboardID keyboardID, int rawcod
 // ---------------------------------------------------------------- settings
 
 static NSString* const kOpacityKey = @"BlueWake.ControlOpacity";
+// Play-time button opacity: 0.65 by default. The reference's 0.45 washed the
+// buttons out over bright scenes, and a saved value below 0.5 leaves them
+// near-invisible in play — and it survives installing a new build over the
+// old one, so it is raised to the default once (see migrateControlOpacity).
+static const CGFloat kControlOpacityDefault = 0.65;
+static NSString* const kOpacityMigratedKey = @"BlueWake.OpacityMigrated";
 static NSString* const kSizeKey = @"BlueWake.ControlSize";
 static NSString* const kHideOnControllerKey = @"BlueWake.HideOnController";
 static NSString* const kShowTouchKey = @"BlueWake.ShowTouchControls";
@@ -516,6 +522,7 @@ static UIAlertAction* BWHDAction(UIAlertController* alert, NSString* title, UIAl
 - (void)removeSelectedControl;
 - (void)restoreRemovedControls;
 - (void)toggleEditorGrid;
+- (void)migrateControlOpacity;
 - (void)pinched:(UIPinchGestureRecognizer*)pinch;
 @end
 
@@ -595,6 +602,19 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
     BOOL _hdBackgroundGraceStarted, _hdImportDismissing;
 }
 
+// One-time: a saved opacity below 0.5 leaves the buttons near-invisible in
+// play, and it survives installing a new build over the old one. Raise it to
+// the new default once; the Opacity slider still lets the player turn it back
+// down afterwards, deliberately.
+- (void)migrateControlOpacity {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if ([d boolForKey:kOpacityMigratedKey])
+        return;
+    [d setBool:YES forKey:kOpacityMigratedKey];
+    if ([d objectForKey:kOpacityKey] != nil && [d doubleForKey:kOpacityKey] < 0.5)
+        [d setDouble:kControlOpacityDefault forKey:kOpacityKey];
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _hdBackgroundTask = UIBackgroundTaskInvalid;
@@ -608,6 +628,7 @@ static void BWDumpMenu(UIMenuElement* element, int depth) {
             @BW_MOD_BETTERWW_KEY : @([d boolForKey:@BW_MOD_BETTERWW_KEY]),
             @BW_HD_LOOK_KEY : @([d boolForKey:@BW_HD_LOOK_KEY]),
         };
+        [self migrateControlOpacity];
         _buttons = [NSMutableArray array];
         _editGestures = [NSMutableArray array];
         [self buildTouchControls];
@@ -2173,6 +2194,8 @@ static NSString* BWQuestLogSummary(const BWQuestLog& log) {
     NSDictionary* info = NSBundle.mainBundle.infoDictionary;
     NSMutableString* report = [NSMutableString string];
     [report appendFormat:@"BlueWake %@ (%@)\n", info[@"CFBundleShortVersionString"], info[@"CFBundleVersion"]];
+    [report appendFormat:@"Built %s %s, control opacity: %.2f\n", __DATE__, __TIME__,
+                         BWDefault(kOpacityKey, kControlOpacityDefault)];
     [report appendFormat:@"Device %s, %@ %@\n", sys.machine, UIDevice.currentDevice.systemName,
                          UIDevice.currentDevice.systemVersion];
 #if TARGET_OS_SIMULATOR
@@ -2875,7 +2898,7 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
 
 - (void)updateAppearance {
     const BOOL hidden = [self touchControlsHidden];
-    const CGFloat alpha = _editing ? 1.0 : BWDefault(kOpacityKey, 0.45);  // faded by default, like the reference
+    const CGFloat alpha = _editing ? 1.0 : BWDefault(kOpacityKey, kControlOpacityDefault);
     NSArray* removed = [[NSUserDefaults standardUserDefaults] arrayForKey:BWLayoutKey(self, @"RemovedControls")];
     for (UIView* control in [self gameplayControls]) {
         BOOL extraHidden = NO;
@@ -3090,7 +3113,7 @@ static const NSTimeInterval kDragLookCentrePulse = 0.15;  // seconds L is held f
 
 - (void)showSettingsPanel {
     [self endLayoutEditing];
-    _opacitySlider.value = BWDefault(kOpacityKey, 0.45);
+    _opacitySlider.value = BWDefault(kOpacityKey, kControlOpacityDefault);
     _sizeSlider.value = BWDefault(kSizeKey, 1.0);
     _hideSwitch.on = BWBoolDefault(kHideOnControllerKey, YES);
     _editSwitch.on = NO;
